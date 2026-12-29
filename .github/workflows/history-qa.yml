@@ -1,0 +1,140 @@
+name: Editor history verification
+on:
+  push:
+    branches: ['qa/history-67a397c-4b793fc']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'bei-114/IzukiJS'
+    runs-on: ubuntu-latest
+    timeout-minutes: 21
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [android, compose]
+    steps:
+      - name: Checkout reviewed source
+        uses: actions/checkout@v7
+        with:
+          ref: 'e3a55638b2ae32da6ad8f76b2b169e7ca6aa51cb'
+          persist-credentials: false
+
+      - name: Check exact commit and source tree
+        run: |
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "e3a55638b2ae32da6ad8f76b2b169e7ca6aa51cb"
+          test "$(git rev-parse 'HEAD^{tree}')" = "4b793fc9d5a0197ebfc62de5da364f493235e923"
+          chmod +x ./gradlew
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+          accept-android-sdk-licenses: false
+
+      - name: Install Android SDK platform, NDK and CMake
+        run: sdkmanager --install "platforms;android-37.1" "ndk;27.1.12297006" "cmake;3.22.1"
+
+      - name: Check documentation, versions and compatibility tests
+        if: matrix.check == 'android'
+        run: |
+          python3 scripts/check_versions.py
+          python3 scripts/check_docs.py
+          npm --offline --prefix tools/autojs-compat test
+
+      - name: Run all Android unit tests
+        if: matrix.check == 'android'
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Compile Android instrumentation tests
+        if: matrix.check == 'android'
+        run: ./gradlew :app:compileDebugAndroidTestKotlin --stacktrace
+
+      - name: Run lint
+        if: matrix.check == 'android'
+        run: ./gradlew lintDebug --stacktrace
+
+      - name: Assemble debug APK
+        if: matrix.check == 'android'
+        run: ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Configure isolated local Compose test fixture
+        if: matrix.check == 'compose'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          # Keep the application dependency graph, omit startup services in this disposable fixture.
+          app = Path('app/src/main/java/com/benton/izukijs/IzukiApp.kt')
+          assert app.read_text().count('        container.init()') == 1
+          app.write_text(app.read_text().replace('        container.init()', '        // Test application: dependency injection only.'))
+          # Use the public Google mirror for Robolectric artifacts in this runner only.
+          settings = Path('settings.gradle.kts')
+          marker = '        google()\n        mavenCentral()'
+          assert settings.read_text().count(marker) == 1
+          settings.write_text(settings.read_text().replace(marker, '''        google()
+                  maven(url = "https://maven-central.storage-download.googleapis.com/maven2") {
+                      content { includeGroup("org.robolectric") }
+                  }
+                  mavenCentral()'''))
+          with open('app/build.gradle.kts', 'a') as build:
+              build.write("""
+          android.testOptions.unitTests.isIncludeAndroidResources = true
+          tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+              systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2")
+          }
+          dependencies {
+              testImplementation(platform(libs.androidx.compose.bom))
+              testImplementation(libs.androidx.compose.ui.test.junit4)
+              testImplementation(libs.androidx.junit)
+              testImplementation("org.robolectric:robolectric:4.18.1")
+          }
+          """)
+          source = Path("app/src/androidTest/java/com/benton/izukijs/ui/editor/EditorVersionHistoryTest.kt")
+          target = Path(str(source).replace("/androidTest/", "/test/"))
+          assert not target.exists()
+          annotated = source.read_text().replace('@RunWith(AndroidJUnit4::class)', '@RunWith(AndroidJUnit4::class)\n@org.robolectric.annotation.Config(sdk = [35], qualifiers = "w411dp-h891dp")')
+          target.write_text(annotated)
+          PY
+          git diff --exit-code -- app/src/main/java/com/benton/izukijs/ui app/src/main/java/com/benton/izukijs/data app/src/main/res
+
+      - name: Exercise EditorScreen in Robolectric API 35
+        if: matrix.check == 'compose'
+        run: ./gradlew --max-workers=2 :app:testDebugUnitTest --tests com.benton.izukijs.ui.editor.EditorVersionHistoryTest --stacktrace
+
+      - name: Summarize JUnit XML
+        if: always()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as et
+          suites = [et.parse(f).getroot() for f in Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml")]
+          assert suites, "no test results"
+          keys = ("tests", "failures", "errors", "skipped")
+          def report(label, group):
+              totals = {key:sum(int(s.get(key, "0")) for s in group) for key in keys}
+              print(label, len(group), "suites", totals)
+              return totals
+          report("ALL", suites)
+          for suite in suites:
+              if suite.get("name", "").endswith(("ScriptHistoryRepositoryTest", "EditorVersionHistoryTest")):
+                  report("COVERAGE " + suite.get("name"), [suite])
+                  for case in suite.findall("testcase"):
+                      print("CASE", case.get("name"), [e.tag for e in case])
+                      for failed in case.findall("failure"):
+                          print("FAILED", (failed.text or "")[:2200])
+          if "${{ matrix.check }}" == "compose":
+              cases = [case for s in suites for case in s.findall("testcase")]
+              assert len(cases) == 5 and all(len(case) == 0 for case in cases)
+          else:
+              assert sum(int(s.get("tests")) for s in suites)>1185
+          PY
