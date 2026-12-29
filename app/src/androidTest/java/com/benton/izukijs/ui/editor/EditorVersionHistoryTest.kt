@@ -5,10 +5,12 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.benton.izukijs.R
 import com.benton.izukijs.di.appContainer
@@ -116,6 +118,98 @@ class EditorVersionHistoryTest {
     }
 
     @Test
+    fun lostModuleDraftCannotBeSavedOverProjectEntry() {
+        val entry = projectWithMatchingFiles()
+        val module = requireNotNull(entry.projectRoot).resolve("helper.js")
+        val state = openEditor(entry, "same")
+        switchTo("helper.js")
+        waitForText("helper.js")
+        check(module.delete())
+        compose.onNode(hasSetTextAction()).performTextReplacement("moduleDraft")
+        state.emulateSavedInstanceStateRestore()
+        assertRecoveryInsteadOfOverwrite(entry.file)
+        compose.onNodeWithContentDescription(label(R.string.common_back)).performClick()
+        waitForText(label(R.string.script_edit_discard_title))
+        compose.onNodeWithText(label(R.string.common_cancel)).performClick()
+        compose.onNodeWithText(label(R.string.editor_conflict_save_copy)).performClick()
+        compose.waitUntil(timeoutMillis = 10_000) {
+            scripts.list().any { it.id.startsWith(prefix) && !it.isProjectEntry }
+        }
+        val copy = scripts.list().single { it.id.startsWith(prefix) && !it.isProjectEntry }
+        created += copy
+        assertEquals("moduleDraft", scripts.read(copy))
+        assertEquals("same", scripts.read(entry))
+    }
+
+    @Test
+    fun replacementProjectEntryDoesNotInheritDraftAndRetryKeepsIt() {
+        val entry = projectWithMatchingFiles()
+        val alternate = requireNotNull(entry.projectRoot).resolve("helper.js")
+        val state = openEditor(entry, "same")
+        check(entry.file.delete())
+        compose.onNode(hasSetTextAction()).performTextReplacement("mainDraft")
+        state.emulateSavedInstanceStateRestore()
+        assertRecoveryInsteadOfOverwrite(alternate)
+        entry.file.writeText("same")
+        compose.onNodeWithText(label(R.string.common_retry)).performClick()
+        waitForEditor("mainDraft")
+        compose.onNodeWithContentDescription(label(R.string.common_back)).performClick()
+        compose.waitUntil(timeoutMillis = 10_000) { entry.file.readText() == "mainDraft" }
+        assertEquals("same", alternate.readText())
+    }
+
+    @Test
+    fun vanishedProjectFileDoesNotOpenAsAnEmptyEditor() {
+        val entry = projectWithMatchingFiles()
+        openEditor(entry, "same")
+        menu(R.string.editor_project_files)
+        waitForText("helper.js")
+        check(requireNotNull(entry.projectRoot).resolve("helper.js").delete())
+        compose.onNodeWithText("helper.js").performClick()
+        assertReadFailureKeeps("same")
+    }
+
+    @Test
+    fun deletedConflictSourceDoesNotClearDraftOnReload() {
+        val script = create("draft", "before")
+        openEditor(script, "before")
+        script.file.writeText("external")
+        compose.onNode(hasSetTextAction()).performTextReplacement("localDraft")
+        compose.onNodeWithContentDescription(label(R.string.common_back)).performClick()
+        waitForText(label(R.string.editor_conflict_reload))
+        check(script.file.delete())
+        compose.onNodeWithText(label(R.string.editor_conflict_reload)).performClick()
+        assertReadFailureKeeps("localDraft")
+    }
+
+    private fun projectWithMatchingFiles(): ScriptInfo {
+        val id = prefix + "project"
+        val root = File(scripts.storageRoot(), "projects/$id")
+        check(root.mkdirs())
+        root.resolve("main.js").writeText("same")
+        root.resolve("helper.js").writeText("same")
+        return requireNotNull(scripts.find(id)).also { created += it }
+    }
+
+    private fun assertRecoveryInsteadOfOverwrite(other: File) {
+        val retry = hasText(label(R.string.common_retry))
+        compose.waitUntil(timeoutMillis = 10_000) {
+            other.readText() != "same" || compose.onAllNodes(retry).fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals("same", other.readText())
+        compose.onNode(retry).assertExists()
+    }
+
+    private fun assertReadFailureKeeps(text: String) {
+        val failure = label(R.string.editor_load_failed)
+        compose.waitUntil(timeoutMillis = 10_000) {
+            notices.currentSnackbarData?.visuals?.message == failure ||
+                compose.onAllNodes(hasSetTextAction() and hasText("")).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(hasSetTextAction() and hasText(text)).assertExists()
+    }
+
+    @Test
     fun failedRenameKeepsHistoryWithTheOriginalId() {
         val script = create("draft", "entryBefore")
         scripts.write(script, "entryNow")
@@ -152,9 +246,10 @@ class EditorVersionHistoryTest {
     private fun create(name: String, code: String): ScriptInfo =
         scripts.create(prefix + name, code).also { created += it }
 
-    private fun openEditor(script: ScriptInfo, text: String) {
+    private fun openEditor(script: ScriptInfo, text: String): StateRestorationTester {
         val snackbar = SnackbarController(notices)
-        compose.setContent {
+        val state = StateRestorationTester(compose)
+        state.setContent {
             IzukiJSTheme(dynamicColor = false) {
                 CompositionLocalProvider(LocalSnackbarController provides snackbar) {
                     EditorScreen(script.id, onBack = {})
@@ -162,6 +257,7 @@ class EditorVersionHistoryTest {
             }
         }
         waitForEditor(text)
+        return state
     }
 
     private fun label(resId: Int) = compose.activity.getString(resId)
