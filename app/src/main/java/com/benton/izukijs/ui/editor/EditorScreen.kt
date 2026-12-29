@@ -87,6 +87,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.benton.izukijs.R
 import com.benton.izukijs.data.ScriptVersion
@@ -154,6 +155,7 @@ fun EditorScreen(scriptId: String, onBack: () -> Unit) {
     var replacement by rememberSaveable(scriptId) { mutableStateOf("") }
     var showReplaceAllConfirm by rememberSaveable(scriptId) { mutableStateOf(false) }
     var pendingRestore by remember(scriptId) { mutableStateOf<ScriptVersion?>(null) }
+    var restoring by remember(scriptId) { mutableStateOf(false) }
     var activeMatch by remember(scriptId) { mutableStateOf(0) }
     var editorFocused by remember(scriptId) { mutableStateOf(false) }
 
@@ -423,40 +425,37 @@ fun EditorScreen(scriptId: String, onBack: () -> Unit) {
     }
 
     fun restoreVersion(version: ScriptVersion) {
+        if (restoring) return
+        restoring = true
+        val before = snapshot()
         scope.launch {
-            val content = viewModel.readVersion(version)
-            if (content == null) {
-                snackbar.show(resources.getString(R.string.editor_history_restore_failed))
-                return@launch
-            }
-            val before = snapshot()
-            // 恢复前强制留档当前内容，避免自动保存节流把当前版本吞掉。
-            viewModel.recordCurrent(current.id, editorValue.text)
-            when (val outcome = persist(content)) {
-                is PersistOutcome.Saved -> {
-                    // 使用实际落盘内容，避免恢复期间被更新版本保存取代后编辑器与磁盘不一致。
-                    editorValue = TextFieldValue(outcome.content)
-                    viewModel.recordEdit(before, force = true)
-                    viewModel.closeHistory()
-                    // 对话框先关闭再提示，避免 snackbar 挂起导致弹窗迟迟不消失。
-                    scope.launch {
-                        snackbar.show(resources.getString(R.string.editor_history_restored))
+            val message = try {
+                val content = viewModel.readVersion(version)
+                when {
+                    content == null -> R.string.editor_history_restore_failed
+                    !viewModel.recordCurrent(current.id, before.text) -> R.string.editor_history_backup_failed
+                    else -> when (val outcome = persist(content)) {
+                        is PersistOutcome.Saved -> {
+                            editorValue = TextFieldValue(outcome.content)
+                            viewModel.recordEdit(before, force = true)
+                            R.string.editor_history_restored
+                        }
+                        is PersistOutcome.Conflict -> null
+                        is PersistOutcome.Failed -> R.string.editor_save_failed
                     }
                 }
-
-                is PersistOutcome.Conflict -> viewModel.closeHistory()
-                is PersistOutcome.Failed -> {
-                    snackbar.show(resources.getString(R.string.editor_save_failed))
-                }
+            } finally {
+                restoring = false
             }
+            message?.let { snackbar.show(resources.getString(it)) }
         }
     }
 
     // 自动保存：停止输入片刻后静默落盘，避免只依赖返回时写盘导致丢失。
     // 写盘用 NonCancellable 包裹，防止下一次按键取消协程时写到一半被中断。
     // 冲突未解决时暂停自动保存，避免每次输入都重复失败。
-    LaunchedEffect(text, editorSettings.autoSave, effectiveSaved) {
-        if (!editorSettings.autoSave) return@LaunchedEffect
+    LaunchedEffect(text, editorSettings.autoSave, effectiveSaved, restoring) {
+        if (restoring || !editorSettings.autoSave) return@LaunchedEffect
         if (conflict != null) return@LaunchedEffect
         if (text == effectiveSaved) return@LaunchedEffect
         delay(AUTOSAVE_DELAY_MS)
@@ -909,6 +908,7 @@ fun EditorScreen(scriptId: String, onBack: () -> Unit) {
     if (history.open) {
         EditorHistoryDialog(
             history = history,
+            onSwitchHistory = { viewModel.openHistory(current.id, sharedLegacy = it) },
             onDismiss = { viewModel.closeHistory() },
             onRestore = {
                 pendingRestore = it
@@ -929,6 +929,11 @@ fun EditorScreen(scriptId: String, onBack: () -> Unit) {
             },
             onDismiss = { pendingRestore = null },
         )
+    }
+
+    // 保持模态直到读取、备份和写盘全部结束，避免迟到的恢复结果覆盖新输入。
+    if (restoring) {
+        Dialog(onDismissRequest = {}) { CircularProgressIndicator() }
     }
 
     if (showReplaceAllConfirm) {
