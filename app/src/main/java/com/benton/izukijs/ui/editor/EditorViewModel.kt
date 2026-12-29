@@ -11,11 +11,12 @@ import com.benton.izukijs.model.EnvText
 import com.benton.izukijs.model.ScriptEnvSpec
 import com.benton.izukijs.model.ScriptInfo
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicInteger
@@ -25,6 +26,8 @@ data class EditorHistoryState(
     val open: Boolean = false,
     val loading: Boolean = false,
     val entries: List<Pair<ScriptVersion, String>> = emptyList(),
+    val hasSharedLegacy: Boolean = false,
+    val showingSharedLegacy: Boolean = false,
 )
 
 /** 运行前需要补全参数的提示。 */
@@ -145,25 +148,37 @@ class EditorViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun openHistory(scriptId: String) {
-        _history.update { it.copy(open = true, loading = true) }
-        viewModelScope.launch {
-            val entries = withContext(Dispatchers.IO) {
-                container.scriptRepository.history.list(scriptId).map { version ->
-                    val preview = container.scriptRepository.history.readOrNull(version)
-                        ?.lineSequence()
-                        ?.firstOrNull()
-                        .orEmpty()
-                        .take(80)
-                    version to preview
+    private var historyJob: Job? = null
+
+    fun openHistory(document: ScriptInfo, sharedLegacy: Boolean = false) {
+        historyJob?.cancel()
+        _history.value = EditorHistoryState(open = true, loading = true)
+        historyJob = viewModelScope.launch {
+            _history.value = withContext(Dispatchers.IO) {
+                val store = container.scriptRepository.history
+                val shared = store.sharedLegacyVersions(document.id) + if (document.isProjectEntry) {
+                    // 旧版也可能按“项目名/入口路径”留档。
+                    store.sharedLegacyVersions("${document.id}/${document.relativePath}")
+                } else {
+                    emptyList()
                 }
+                val versions = if (sharedLegacy) shared.sortedByDescending { it.timestamp } else store.list(document.id)
+                EditorHistoryState(
+                    open = true,
+                    hasSharedLegacy = shared.isNotEmpty(),
+                    showingSharedLegacy = sharedLegacy,
+                    entries = versions.map { version ->
+                        ensureActive()
+                        version to store.readPreview(version)
+                    },
+                )
             }
-            _history.update { it.copy(loading = false, entries = entries) }
         }
     }
 
     fun closeHistory() {
-        _history.update { it.copy(open = false) }
+        historyJob?.cancel()
+        _history.value = EditorHistoryState()
     }
 
     suspend fun readVersion(version: ScriptVersion): String? = withContext(Dispatchers.IO) {
@@ -171,7 +186,7 @@ class EditorViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     /** 恢复版本前强制留档当前内容，避免自动保存节流把当前版本吞掉。 */
-    suspend fun recordCurrent(scriptId: String, content: String) = withContext(Dispatchers.IO) {
+    suspend fun recordCurrent(scriptId: String, content: String): Boolean = withContext(Dispatchers.IO) {
         container.scriptRepository.history.record(scriptId, content, force = true)
     }
 

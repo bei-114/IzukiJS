@@ -339,6 +339,8 @@ class ScriptRepository(
                 desired
             }
             val target = File(parent, filename)
+            if (target == script.file) return@synchronized script
+            check(!target.exists()) { "目标文件已存在: $filename" }
             check(script.file.renameTo(target)) { "模块重命名失败: ${script.id}" }
             val relative = target.relativeTo(projectRoot).invariantSeparatorsPath
             history.move(script.id, "${projectRoot.name}/$relative")
@@ -347,7 +349,7 @@ class ScriptRepository(
         }
         val id = uniqueId(sanitize(newName))
         val target = File(scriptsDir, id + EXTENSION)
-        script.file.renameTo(target)
+        check(script.file.renameTo(target)) { "脚本重命名失败: ${script.id}" }
         history.move(script.id, id)
         bumpRevision()
         target.toScriptInfo()

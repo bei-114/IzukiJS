@@ -1,0 +1,191 @@
+package com.benton.izukijs.ui.editor
+
+import androidx.activity.ComponentActivity
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.benton.izukijs.R
+import com.benton.izukijs.di.appContainer
+import com.benton.izukijs.model.ScriptInfo
+import com.benton.izukijs.ui.common.LocalSnackbarController
+import com.benton.izukijs.ui.common.SnackbarController
+import com.benton.izukijs.ui.theme.IzukiJSTheme
+import java.io.File
+import java.util.UUID
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** 使用独立测试数据，从实际编辑器菜单进入版本历史。无需执行脚本或启用任何控制后端。 */
+@RunWith(AndroidJUnit4::class)
+class EditorVersionHistoryTest {
+
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+
+    private val prefix = "history-${UUID.randomUUID()}-"
+    private val scripts get() = compose.activity.appContainer.scriptRepository
+    private val created = mutableListOf<ScriptInfo>()
+    private val notices = SnackbarHostState()
+
+    @After
+    fun cleanup() {
+        scripts.deleteAll(created)
+    }
+
+    @Test
+    fun restoreAndUndoAreIsolatedBetweenTwoScripts() {
+        val draft = create("草稿", "draftBefore")
+        val sample = create("示例", "sampleBefore")
+        scripts.write(draft, "draftNow")
+        scripts.write(sample, "sampleNow")
+        openEditor(sample, "sampleNow")
+        menu(R.string.editor_history)
+        waitForText("sampleBefore")
+        compose.onNodeWithText("draftBefore").assertDoesNotExist()
+        restore()
+        waitForEditor("sampleBefore")
+        assertEquals("sampleBefore", scripts.read(sample))
+        assertEquals("draftNow", scripts.read(draft))
+        assertEquals("sampleNow", scripts.history.read(scripts.history.list(sample.id).first()))
+        menu(R.string.editor_undo)
+        waitForEditor("sampleNow")
+    }
+
+    @Test
+    fun legacyHistoryRequiresOptInAndFailedBackupLeavesTextIntact() {
+        val script = create("草稿", "currentDraft")
+        val history = scripts.history
+        history.record(script.id, "ownVersion")
+        val ownDir = requireNotNull(history.list(script.id).single().file.parentFile)
+        val legacy = File(ownDir.parentFile, "${prefix}__")
+        check(legacy.mkdir())
+        try {
+            File(legacy, "100.js").writeText("legacyVersion")
+            openEditor(script, "currentDraft")
+            menu(R.string.editor_history)
+            waitForText("ownVersion")
+            compose.onNodeWithText("legacyVersion").assertDoesNotExist()
+            compose.onNodeWithText(label(R.string.editor_history_legacy)).performClick()
+            waitForText("legacyVersion")
+            compose.onNodeWithText(label(R.string.editor_history_legacy_hint)).assertExists()
+
+            // 仅让本测试创建的脚本无法留档，旧版文件仍可读。
+            history.deleteFor(script.id)
+            check(ownDir.createNewFile())
+            restore()
+            val failure = label(R.string.editor_history_backup_failed)
+            compose.waitUntil(timeoutMillis = 10_000) { notices.currentSnackbarData?.visuals?.message == failure }
+            waitForEditor("currentDraft")
+            assertEquals("currentDraft", scripts.read(script))
+            assertTrue(File(legacy, "100.js").isFile)
+        } finally {
+            legacy.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun projectEntryUsesItsOriginalHistoryAfterSwitchingFiles() {
+        val projectId = prefix + "project"
+        val root = File(scripts.storageRoot(), "projects/$projectId")
+        check(root.mkdirs())
+        try {
+            File(root, "main.js").writeText("projectBefore")
+            File(root, "helper.js").writeText("helperText")
+            val entry = requireNotNull(scripts.find(projectId))
+            created += entry
+            scripts.write(entry, "projectNow")
+            openEditor(entry, "projectNow")
+            switchTo("helper.js")
+            waitForEditor("helperText")
+            switchTo("main.js")
+            waitForEditor("projectNow")
+            menu(R.string.editor_history)
+            waitForText("projectBefore")
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failedRenameKeepsHistoryWithTheOriginalId() {
+        val script = create("draft", "entryBefore")
+        scripts.write(script, "entryNow")
+        check(script.file.delete())
+        val result = runCatching { scripts.rename(script, prefix + "renamed") }
+        assertTrue(result.isFailure)
+        assertEquals("entryBefore", scripts.history.read(scripts.history.list(script.id).single()))
+    }
+
+    @Test
+    fun renamingAModuleCannotReplaceAnotherFile() {
+        val projectId = prefix + "modules"
+        val root = File(scripts.storageRoot(), "projects/$projectId")
+        check(root.mkdirs())
+        try {
+            File(root, "main.js").writeText("entry")
+            val first = File(root, "first.js").apply { writeText("first") }
+            val other = File(root, "other.js").apply { writeText("other") }
+            val module = scripts.projectFiles(projectId).single { it.file == first }
+            assertTrue(runCatching { scripts.rename(module, other.name) }.isFailure)
+            assertEquals("first", first.readText())
+            assertEquals("other", other.readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    private fun switchTo(file: String) {
+        menu(R.string.editor_project_files)
+        waitForText(file)
+        compose.onNodeWithText(file).performClick()
+    }
+
+    private fun create(name: String, code: String): ScriptInfo =
+        scripts.create(prefix + name, code).also { created += it }
+
+    private fun openEditor(script: ScriptInfo, text: String) {
+        val snackbar = SnackbarController(notices)
+        compose.setContent {
+            IzukiJSTheme(dynamicColor = false) {
+                CompositionLocalProvider(LocalSnackbarController provides snackbar) {
+                    EditorScreen(script.id, onBack = {})
+                }
+            }
+        }
+        waitForEditor(text)
+    }
+
+    private fun label(resId: Int) = compose.activity.getString(resId)
+
+    private fun menu(item: Int) {
+        compose.onNodeWithContentDescription(label(R.string.common_more)).performClick()
+        compose.onNodeWithText(label(item)).performClick()
+    }
+
+    private fun restore() {
+        compose.onNodeWithText(label(R.string.editor_history_restore)).performClick()
+        waitForText(label(R.string.editor_restore_confirm_title))
+        compose.onNodeWithText(label(R.string.editor_history_restore)).performClick()
+    }
+
+    private fun waitForEditor(text: String) {
+        compose.waitUntil(timeoutMillis = 10_000) {
+            compose.onAllNodes(hasSetTextAction() and hasText(text)).fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
+    private fun waitForText(text: String) {
+        compose.waitUntil(timeoutMillis = 10_000) {
+            compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+}
