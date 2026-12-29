@@ -24,9 +24,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
@@ -87,6 +89,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.benton.izukijs.R
 import com.benton.izukijs.data.ScriptVersion
@@ -141,7 +144,8 @@ fun EditorScreen(scriptId: String, onBack: () -> Unit) {
         mutableStateOf(TextFieldValue(""))
     }
     var savedCode by rememberSaveable(scriptId) { mutableStateOf("") }
-    var loaded by rememberSaveable(scriptId) { mutableStateOf(false) }
+    // 项目 id 不变时，main.js 删除后仍可能解析到另一个入口。恢复草稿前核对原文件。
+    var loadedPath by rememberSaveable(scriptId) { mutableStateOf<String?>(null) }
     var consoleCollapsed by rememberSaveable(scriptId) { mutableStateOf(true) }
 
     // 版本历史 / 运行参数由 ViewModel 承载；这里只保留弹窗开关。
@@ -154,6 +158,7 @@ fun EditorScreen(scriptId: String, onBack: () -> Unit) {
     var replacement by rememberSaveable(scriptId) { mutableStateOf("") }
     var showReplaceAllConfirm by rememberSaveable(scriptId) { mutableStateOf(false) }
     var pendingRestore by remember(scriptId) { mutableStateOf<ScriptVersion?>(null) }
+    var restoring by remember(scriptId) { mutableStateOf(false) }
     var activeMatch by remember(scriptId) { mutableStateOf(0) }
     var editorFocused by remember(scriptId) { mutableStateOf(false) }
 
@@ -175,51 +180,65 @@ fun EditorScreen(scriptId: String, onBack: () -> Unit) {
 
     LaunchedEffect(scriptId, reloadToken) {
         loadError = false
+        notFound = false
         try {
             val found = container.scriptRepository.findAsync(scriptId)
-            script = found
-            if (found == null) {
+            val targetId = activeFileId ?: scriptId
+            val target = if (targetId == scriptId) found else container.scriptRepository.findAsync(targetId)
+            if (found == null || target == null || (loadedPath != null && loadedPath != target.file.absolutePath)) {
                 notFound = true
                 return@LaunchedEffect
             }
-            notFound = false
-            val restored = activeFileId?.takeIf { it != found.id }?.let {
-                container.scriptRepository.findAsync(it)
-            }
-            val target = restored ?: found
-            if (activeFile == null) activeFile = target
-            if (restored == null) activeFileId = found.id
-            // 若编辑内容已由 SavedState 恢复（配置变更重建），不要再从磁盘覆盖，以免丢失未保存改动。
-            if (!loaded) {
-                val text = container.scriptRepository.readAsync(target)
+            // 恢复失败时保留原草稿。只在首次打开时从磁盘初始化编辑区。
+            if (loadedPath == null) {
+                val text = container.scriptRepository.readForEditorAsync(target)
+                if (text == null) {
+                    loadError = true
+                    return@LaunchedEffect
+                }
                 editorValue = TextFieldValue(text)
                 savedCode = text
-                viewModel.bindDocument(target.id, text)
+                loadedPath = target.file.absolutePath
                 viewModel.clearHistory()
-                loaded = true
-            } else {
-                // 进程回收后 ViewModel 是新的，用恢复出来的保存基准重新绑定。
-                viewModel.bindDocument(target.id, savedCode)
             }
+            viewModel.bindDocument(target.editorDocument(found).id, savedCode)
+            script = found
+            activeFileId = target.id
+            activeFile = target
         } catch (t: Throwable) {
             if (t is kotlinx.coroutines.CancellationException) throw t
             loadError = true
         }
     }
 
-    LaunchedEffect(persistedContent) {
-        persistedContent?.let { savedCode = it }
-    }
-
-    val current = activeFile ?: script
-    if (current == null || !loaded) {
+    val current = activeFile
+    if (current == null) {
+        val hasDraft = loadedPath != null && editorValue.text != savedCode
+        var copying by remember { mutableStateOf(false) }
+        var copyName by rememberSaveable(scriptId) { mutableStateOf<String?>(null) }
+        var confirmDiscard by remember { mutableStateOf(false) }
+        fun leave() {
+            if (copying) return
+            if (hasDraft && copyName == null) confirmDiscard = true else onBack()
+        }
+        BackHandler(enabled = hasDraft) { leave() }
+        if (confirmDiscard) {
+            ConfirmDialog(
+                title = stringResource(R.string.script_edit_discard_title),
+                message = stringResource(R.string.script_edit_discard_message),
+                confirmLabel = stringResource(R.string.script_edit_discard),
+                destructive = true,
+                onConfirm = onBack,
+                onDismiss = { confirmDiscard = false },
+            )
+        }
         Scaffold(
             topBar = {
                 TopAppBar(
                     title = { Text(stringResource(R.string.editor_title)) },
                     colors = stableTopAppBarColors(),
                     navigationIcon = {
-                        IconButton(onClick = onBack) {
+                        IconButton(onClick = { leave() }, enabled = !copying) {
                             Icon(
                                 Icons.AutoMirrored.Filled.ArrowBack,
                                 contentDescription = stringResource(R.string.common_back),
@@ -234,18 +253,50 @@ fun EditorScreen(scriptId: String, onBack: () -> Unit) {
                 contentAlignment = Alignment.Center,
             ) {
                 when {
-                    notFound -> Text(
-                        stringResource(R.string.editor_not_found, scriptId),
-                        color = MaterialTheme.colorScheme.error,
-                    )
-
-                    loadError -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    notFound || loadError -> Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        val id = activeFileId ?: scriptId
                         Text(
-                            stringResource(R.string.editor_load_failed),
+                            if (notFound) {
+                                stringResource(R.string.editor_not_found, id)
+                            } else {
+                                stringResource(R.string.editor_load_failed)
+                            },
                             color = MaterialTheme.colorScheme.error,
                         )
                         Spacer(Modifier.height(8.dp))
-                        TextButton(onClick = { reloadToken++ }) {
+                        val copy = copyName
+                        if (copy != null) {
+                            Text(stringResource(R.string.editor_conflict_copy_created, copy))
+                        } else if (hasDraft) {
+                            Text(stringResource(R.string.editor_recover_draft))
+                            TextButton(enabled = !copying, onClick = {
+                                if (copying) return@TextButton
+                                copying = true
+                                scope.launch {
+                                    // 为文件扩展名、副本后缀和重名序号预留空间。
+                                    val name = id.take(64).trimEnd { it.isHighSurrogate() }
+                                    val desired = resources.getString(R.string.editor_conflict_copy_name, name)
+                                    try {
+                                        copyName = container.scriptRepository.createAsync(desired, editorValue.text).name
+                                    } catch (e: kotlinx.coroutines.CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        copyName = null
+                                    } finally {
+                                        copying = false
+                                    }
+                                    if (copyName == null) {
+                                        snackbar.show(resources.getString(R.string.editor_conflict_copy_failed))
+                                    }
+                                }
+                            }) {
+                                Text(stringResource(R.string.editor_conflict_save_copy))
+                            }
+                        }
+                        TextButton(enabled = !copying, onClick = { reloadToken++ }) {
                             Text(stringResource(R.string.common_retry))
                         }
                     }
@@ -264,6 +315,12 @@ fun EditorScreen(scriptId: String, onBack: () -> Unit) {
         return
     }
 
+    LaunchedEffect(persistedContent) {
+        persistedContent?.let { savedCode = it }
+    }
+
+    // 项目入口既能从脚本中心打开，也能从项目文件列表返回。保存和版本历史共用同一份归档。
+    val document = current.editorDocument(script)
     val text = editorValue.text
     // 兼容提示只读分析源码，不改变编辑器内容；用户忽略后本次编辑会话不再打扰。
     // 分析会复制整份源码并跑多条正则，输入期间防抖到默认线程，避免大文件打字卡顿。
@@ -416,47 +473,44 @@ fun EditorScreen(scriptId: String, onBack: () -> Unit) {
 
     // 串行写盘与保存基准都由 ViewModel 负责；这里只根据结果决定是否继续后续动作。
     suspend fun persist(content: String, force: Boolean = false): PersistOutcome =
-        viewModel.persist(current, content, force = force)
+        viewModel.persist(document, content, force = force)
 
     fun openHistory() {
-        viewModel.openHistory(current.id)
+        viewModel.openHistory(document)
     }
 
     fun restoreVersion(version: ScriptVersion) {
+        if (restoring) return
+        restoring = true
+        val before = snapshot()
         scope.launch {
-            val content = viewModel.readVersion(version)
-            if (content == null) {
-                snackbar.show(resources.getString(R.string.editor_history_restore_failed))
-                return@launch
-            }
-            val before = snapshot()
-            // 恢复前强制留档当前内容，避免自动保存节流把当前版本吞掉。
-            viewModel.recordCurrent(current.id, editorValue.text)
-            when (val outcome = persist(content)) {
-                is PersistOutcome.Saved -> {
-                    // 使用实际落盘内容，避免恢复期间被更新版本保存取代后编辑器与磁盘不一致。
-                    editorValue = TextFieldValue(outcome.content)
-                    viewModel.recordEdit(before, force = true)
-                    viewModel.closeHistory()
-                    // 对话框先关闭再提示，避免 snackbar 挂起导致弹窗迟迟不消失。
-                    scope.launch {
-                        snackbar.show(resources.getString(R.string.editor_history_restored))
+            val message = try {
+                val content = viewModel.readVersion(version)
+                when {
+                    content == null -> R.string.editor_history_restore_failed
+                    !viewModel.recordCurrent(document.id, before.text) -> R.string.editor_history_backup_failed
+                    else -> when (val outcome = persist(content)) {
+                        is PersistOutcome.Saved -> {
+                            editorValue = TextFieldValue(outcome.content)
+                            viewModel.recordEdit(before, force = true)
+                            R.string.editor_history_restored
+                        }
+                        is PersistOutcome.Conflict -> null
+                        is PersistOutcome.Failed -> R.string.editor_save_failed
                     }
                 }
-
-                is PersistOutcome.Conflict -> viewModel.closeHistory()
-                is PersistOutcome.Failed -> {
-                    snackbar.show(resources.getString(R.string.editor_save_failed))
-                }
+            } finally {
+                restoring = false
             }
+            message?.let { snackbar.show(resources.getString(it)) }
         }
     }
 
     // 自动保存：停止输入片刻后静默落盘，避免只依赖返回时写盘导致丢失。
     // 写盘用 NonCancellable 包裹，防止下一次按键取消协程时写到一半被中断。
     // 冲突未解决时暂停自动保存，避免每次输入都重复失败。
-    LaunchedEffect(text, editorSettings.autoSave, effectiveSaved) {
-        if (!editorSettings.autoSave) return@LaunchedEffect
+    LaunchedEffect(text, editorSettings.autoSave, effectiveSaved, restoring) {
+        if (restoring || !editorSettings.autoSave) return@LaunchedEffect
         if (conflict != null) return@LaunchedEffect
         if (text == effectiveSaved) return@LaunchedEffect
         delay(AUTOSAVE_DELAY_MS)
@@ -536,16 +590,16 @@ fun EditorScreen(scriptId: String, onBack: () -> Unit) {
                     }
                 }
             }
-            val content = runCatching {
-                container.scriptRepository.readAsync(file)
-            }.getOrNull()
+            val content = container.scriptRepository.readForEditorAsync(file)
             if (content == null) {
+                projectFilesOpen = false
                 snackbar.show(resources.getString(R.string.editor_load_failed))
                 return@launch
             }
             activeFile = file
             activeFileId = file.id
-            viewModel.bindDocument(file.id, content)
+            loadedPath = file.file.absolutePath
+            viewModel.bindDocument(file.editorDocument(script).id, content)
             viewModel.clearHistory()
             editorValue = TextFieldValue(content)
             savedCode = content
@@ -909,6 +963,7 @@ fun EditorScreen(scriptId: String, onBack: () -> Unit) {
     if (history.open) {
         EditorHistoryDialog(
             history = history,
+            onSwitchHistory = { viewModel.openHistory(document, sharedLegacy = it) },
             onDismiss = { viewModel.closeHistory() },
             onRestore = {
                 pendingRestore = it
@@ -929,6 +984,11 @@ fun EditorScreen(scriptId: String, onBack: () -> Unit) {
             },
             onDismiss = { pendingRestore = null },
         )
+    }
+
+    // 保持模态直到读取、备份和写盘全部结束，避免迟到的恢复结果覆盖新输入。
+    if (restoring) {
+        Dialog(onDismissRequest = {}) { CircularProgressIndicator() }
     }
 
     if (showReplaceAllConfirm) {
@@ -960,15 +1020,15 @@ fun EditorScreen(scriptId: String, onBack: () -> Unit) {
             scriptName = current.name,
             onReload = {
                 scope.launch {
-                    val disk = runCatching { container.scriptRepository.readAsync(current) }.getOrNull()
+                    val disk = container.scriptRepository.readForEditorAsync(current)
                     if (disk == null) {
-                        snackbar.show(resources.getString(R.string.editor_save_failed))
+                        snackbar.show(resources.getString(R.string.editor_load_failed))
                         return@launch
                     }
                     val before = snapshot()
                     viewModel.recordEdit(before, force = true)
                     editorValue = TextFieldValue(disk)
-                    viewModel.resetSavedContent(current.id, disk)
+                    viewModel.resetSavedContent(document.id, disk)
                 }
             },
             onOverwrite = {
@@ -997,12 +1057,12 @@ fun EditorScreen(scriptId: String, onBack: () -> Unit) {
                         return@launch
                     }
                     // 本地内容已经安全保存到副本，原脚本重新加载磁盘版本退出冲突。
-                    val disk = runCatching { container.scriptRepository.readAsync(current) }.getOrNull()
+                    val disk = container.scriptRepository.readForEditorAsync(current)
                     if (disk != null) {
                         val before = snapshot()
                         viewModel.recordEdit(before, force = true)
                         editorValue = TextFieldValue(disk)
-                        viewModel.resetSavedContent(current.id, disk)
+                        viewModel.resetSavedContent(document.id, disk)
                     } else {
                         viewModel.clearConflict()
                     }
